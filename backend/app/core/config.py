@@ -31,6 +31,7 @@ class Settings(BaseSettings):
     secret_key: str = "dev-secret-change-me" 
     jwt_algorithm: str = "HS256" 
     access_token_expire_minutes: int = 60 * 24 # tokens last 24 hours 
+    max_upload_mb: int = 20  # largest CSV/Excel file accepted by /upload
 
     google_api_key: str = "" 
     gemini_api_key: str = "" 
