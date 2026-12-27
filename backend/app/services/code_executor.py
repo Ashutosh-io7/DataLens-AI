@@ -1,12 +1,35 @@
 from __future__ import annotations
 
 import ast
-import concurrent.futures 
+import multiprocessing
+import os
+import sys
+import threading
 from typing import Any
 import numpy as np
-import pandas as pd 
+import pandas as pd
 
-_exec_pool = concurrent.futures.ThreadPoolExecutor(max_workers=4) 
+# Hard limits for a single query. Each query runs in its own short-lived
+# child process, so when a limit is hit the process is killed outright -
+# unlike a thread, which Python cannot stop and which keeps holding the GIL.
+QUERY_TIMEOUT_SECONDS = 8
+QUERY_MEMORY_LIMIT_MB = 512
+MAX_CONCURRENT_QUERIES = 2
+
+# Caps how many sandbox processes exist at once, so a burst of heavy
+# queries can't exhaust a small server's RAM.
+_query_slots = threading.BoundedSemaphore(MAX_CONCURRENT_QUERIES)
+
+
+def _make_mp_context():
+    """Linux (Render): 'forkserver' starts clean children that don't inherit
+    the web server's threads or locks. Windows/macOS dev: 'spawn'."""
+    if sys.platform.startswith("linux"):
+        return multiprocessing.get_context("forkserver")
+    return multiprocessing.get_context("spawn")
+
+
+_mp_ctx = _make_mp_context()
 
 # ALLOWLIST, not a blocklist: only attribute/method names listed here may be
 # accessed on ANY object in the sandbox (df, pd, np, or anything derived
@@ -87,6 +110,19 @@ class _SafetyVisitor(ast.NodeVisitor):
             raise ValueError(f"Access to '{node.id}' is not permitted.")
         self.generic_visit(node)
 
+    def visit_BinOp(self, node: ast.BinOp):
+        # 10**10**10 would take forever to compute, so exponents must be a
+        # plain number like 2, 0.5 or -1 - never another expression.
+        if isinstance(node.op, ast.Pow):
+            exp = node.right
+            if isinstance(exp, ast.UnaryOp) and isinstance(exp.op, (ast.USub, ast.UAdd)):
+                exp = exp.operand
+            if not (isinstance(exp, ast.Constant)
+                    and isinstance(exp.value, (int, float))
+                    and abs(exp.value) <= 100):
+                raise ValueError("Exponents must be a plain number no larger than 100.")
+        self.generic_visit(node)
+
     def visit_Call(self, node: ast.Call):
         # Only two shapes of call are allowed: calling a method on something
         # (df.mean(), validated separately by visit_Attribute), or calling
@@ -117,38 +153,87 @@ def is_safe_code(code_str: str) -> tuple[bool, str]:
     return True, ""
 
 
-def _run_exec(cleaned_code: str, safe_globals: dict, local_vars: dict) -> None:
-    exec(cleaned_code, safe_globals, local_vars)
+SAFE_BUILTINS = {
+    "len": len, "round": round, "abs": abs, "min": min, "max": max,
+    "sum": sum, "sorted": sorted, "list": list, "dict": dict,
+    "str": str, "int": int, "float": float, "bool": bool,
+}
+
+
+def _apply_memory_limit() -> None:
+    """Linux only: lets the child grow by at most QUERY_MEMORY_LIMIT_MB beyond
+    what it already uses. Past that, Python raises MemoryError instead of the
+    whole server being OOM-killed. No-op on Windows/macOS."""
+    try:
+        import resource
+        with open("/proc/self/statm") as f:
+            current = int(f.read().split()[0]) * os.sysconf("SC_PAGE_SIZE")
+        limit = current + QUERY_MEMORY_LIMIT_MB * 1024 * 1024
+        resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+    except (ImportError, OSError, ValueError):
+        pass
+
+
+def _sandbox_child(conn, cleaned_code: str, df: pd.DataFrame) -> None:
+    """Runs inside the child process. Always reports back through the pipe."""
+    _apply_memory_limit()
+    safe_globals = {"__builtins__": SAFE_BUILTINS, "pd": pd, "np": np, "df": df}
+    local_vars: dict[str, Any] = {}
+    try:
+        exec(cleaned_code, safe_globals, local_vars)
+        if "result" not in local_vars:
+            conn.send(("error", "Pandas query must assign output to `result`."))
+        else:
+            conn.send(("ok", local_vars["result"]))
+    except MemoryError:
+        conn.send(("error", "This query needed too much memory and was stopped - try a narrower question."))
+    except Exception as exc:
+        try:
+            conn.send(("error", f"{type(exc).__name__}: {exc}"))
+        except Exception:
+            pass
+    finally:
+        conn.close()
+
+
+def _run_in_child(cleaned_code: str, df: pd.DataFrame) -> Any:
+    receiver, sender = _mp_ctx.Pipe(duplex=False)
+    proc = _mp_ctx.Process(target=_sandbox_child, args=(sender, cleaned_code, df), daemon=True)
+    proc.start()
+    sender.close()
+    try:
+        if not receiver.poll(QUERY_TIMEOUT_SECONDS):
+            raise ValueError("This query took too long to run and was stopped - try a simpler question.")
+        try:
+            status, payload = receiver.recv()
+        except EOFError:
+            # Child died without answering (e.g. killed by the OS for memory).
+            raise ValueError("This query used too many resources and was stopped - try a narrower question.")
+    finally:
+        receiver.close()
+        if proc.is_alive():
+            proc.kill()
+        proc.join(timeout=2)
+
+    if status == "error":
+        raise ValueError(payload)
+    return payload
 
 
 def execute_pandas_query(code_str: str, df: pd.DataFrame) -> Any:
-    """Executes validated pandas code against a copy of the dataframe.
-    Nothing runs until is_safe_code() has approved every single node in it —
-    this is default-deny, not default-allow-minus-a-blocklist. Also enforces
-    a hard time limit so one expensive query can't stall the server."""
+    """Validates the code against the AST allowlist, then runs it in a
+    separate, killable process with time and memory limits."""
     safe, reason = is_safe_code(code_str)
     if not safe:
         raise ValueError(f"Security validation error: {reason}")
-
-    safe_builtins = {
-        "len": len, "round": round, "abs": abs, "min": min, "max": max,
-        "sum": sum, "sorted": sorted, "list": list, "dict": dict,
-        "str": str, "int": int, "float": float, "bool": bool,
-    }
-    safe_globals = {"__builtins__": safe_builtins, "pd": pd, "np": np, "df": df.copy()}
-    local_vars: dict[str, Any] = {}
 
     cleaned_code = code_str.strip()
     if "\n" not in cleaned_code and not cleaned_code.startswith("result"):
         cleaned_code = f"result = {cleaned_code}"
 
-    future = _exec_pool.submit(_run_exec, cleaned_code, safe_globals, local_vars)
+    if not _query_slots.acquire(timeout=QUERY_TIMEOUT_SECONDS):
+        raise ValueError("The analysis engine is busy right now - please try again in a few seconds.")
     try:
-        future.result(timeout=8)
-    except concurrent.futures.TimeoutError:
-        raise ValueError("This query took too long to run and was stopped — try a simpler question.")
-
-    if "result" not in local_vars:
-        raise ValueError("Pandas query must assign output to `result`.")
-
-    return local_vars["result"]
+        return _run_in_child(cleaned_code, df)
+    finally:
+        _query_slots.release()
