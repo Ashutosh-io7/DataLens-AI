@@ -4,6 +4,15 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 
+# Keys that must never sign real tokens: the code default, the value from
+# .env.example, and empty. Anyone can read these on GitHub.
+INSECURE_SECRET_KEYS = {
+    "",
+    "dev-secret-change-me",
+    "your_random_generated_secret_key_here",
+}
+MIN_SECRET_KEY_LENGTH = 32
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -32,6 +41,28 @@ class Settings(BaseSettings):
         super().__init__(**values)
         if not self.google_api_key:
             self.google_api_key = self.gemini_api_key or os.getenv("GEMINI_API_KEY", "") or os.getenv("GOOGLE_API_KEY", "")
+        self._check_secret_key()
+
+    def _check_secret_key(self) -> None:
+        """Refuses to start a deployed server with a guessable JWT secret.
+        On a laptop it only warns, so local development stays easy."""
+        import os
+        is_weak = (
+            self.secret_key in INSECURE_SECRET_KEYS
+            or len(self.secret_key) < MIN_SECRET_KEY_LENGTH
+        )
+        if not is_weak:
+            return
+
+        is_deployed = self.environment.lower() == "production" or bool(os.getenv("RENDER"))
+        message = (
+            "SECRET_KEY is missing, a known default, or shorter than "
+            f"{MIN_SECRET_KEY_LENGTH} characters. Anyone could forge login tokens. "
+            "Generate one with: python -c \"import secrets; print(secrets.token_urlsafe(48))\""
+        )
+        if is_deployed:
+            raise RuntimeError(message)
+        print(f"[Config] WARNING: {message}") 
 
     @property
     def upload_dir(self) -> Path:

@@ -65,6 +65,21 @@ class TestSecurityUtilities:
                 algorithms=[settings.jwt_algorithm],
             )
 
+    def test_deployed_server_refuses_default_secret_key(self, monkeypatch):
+        from app.core.config import Settings
+        monkeypatch.setenv("RENDER", "true")
+        with pytest.raises(RuntimeError, match="SECRET_KEY"):
+            Settings(secret_key="dev-secret-change-me")
+        with pytest.raises(RuntimeError, match="SECRET_KEY"):
+            Settings(secret_key="too-short")
+
+    def test_deployed_server_accepts_strong_secret_key(self, monkeypatch):
+        from app.core.config import Settings
+        monkeypatch.setenv("RENDER", "true")
+        strong = "k" * 48
+        assert Settings(secret_key=strong).secret_key == strong
+    
+
 class TestChartIsolation:
     """Verifies that get_all_charts strictly scopes charts to the owning user."""
 
