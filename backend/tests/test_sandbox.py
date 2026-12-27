@@ -88,3 +88,18 @@ class TestSandboxExecution:
         result = execute_pandas_query(code, sample_df)
         expected = round(float(sample_df['sales'].max() / sample_df['sales'].min()), 2)
         assert result == expected
+
+    def test_rejects_runaway_exponent(self):
+        safe, reason = is_safe_code("result = 10**10**10")
+        assert safe is False
+        assert "exponent" in reason.lower()
+
+    def test_runaway_query_is_killed_and_server_recovers(self, sample_df, monkeypatch):
+        import app.services.code_executor as ce
+        monkeypatch.setattr(ce, "QUERY_TIMEOUT_SECONDS", 3)
+        # Catastrophic regex backtracking: would run for hours in a thread.
+        evil = "result = (df['category'] + 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!').str.contains('^(\\\\w+)*$')"
+        with pytest.raises(ValueError, match="too long"):
+            execute_pandas_query(evil, sample_df)
+        # The engine still works normally afterwards.
+        assert execute_pandas_query("df['sales'].sum()", sample_df) == 1225.0

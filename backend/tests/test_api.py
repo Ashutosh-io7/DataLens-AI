@@ -42,3 +42,24 @@ class TestApiEndpoints:
             headers={"Authorization": "Bearer invalid.fake.token"},
         )
         assert response.status_code == status.HTTP_401_UNAUTHORIZED
+
+    def test_upload_rejects_oversized_file(self, client, monkeypatch):
+        import uuid
+        from types import SimpleNamespace
+        from main import app
+        from app.core.config import settings
+        from app.core.security import get_current_user
+
+        monkeypatch.setattr(settings, "max_upload_mb", 1)
+        app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id=uuid.uuid4())
+        try:
+            big_csv = b"a,b\n" + b"1,2\n" * 300_000  # about 1.2 MB
+            response = client.post(
+                "/api/datasets/upload",
+                files={"file": ("big.csv", big_csv, "text/csv")},
+            )
+        finally:
+            app.dependency_overrides.pop(get_current_user, None)
+
+        assert response.status_code == 413
+        assert "too large" in response.json()["detail"].lower()

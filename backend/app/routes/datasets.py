@@ -47,7 +47,7 @@ def _ensure_owner(metadata: dict, current_user: User) -> None:
 
 
 @router.post("/upload")
-async def upload_dataset(
+def upload_dataset(
     file: UploadFile = File(...),
     current_user: User = Depends(get_current_user),
 ):
@@ -62,8 +62,19 @@ async def upload_dataset(
     if extension not in {"csv", "xlsx", "xls"}:
         raise UnsupportedFileTypeError("Only CSV and Excel files are supported.") 
 
+    # Read at most one byte past the limit: enough to know the file is too
+    # big, without ever loading a huge upload into memory.
+    max_bytes = settings.max_upload_mb * 1024 * 1024
+    content = file.file.read(max_bytes + 1)
+    if len(content) > max_bytes:
+        raise HTTPException(
+            status_code=413,
+            detail=f"File is too large. The maximum upload size is {settings.max_upload_mb} MB.",
+        )
+    if not content:
+        raise InvalidDatasetError("The uploaded file is empty.")
+
     try:
-        content = await file.read()
 
         df = read_dataset(
             filename=file.filename,
