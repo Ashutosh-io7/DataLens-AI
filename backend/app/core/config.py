@@ -55,7 +55,7 @@ class Settings(BaseSettings):
         if not is_weak:
             return
 
-        is_deployed = self.environment.lower() == "production" or bool(os.getenv("RENDER"))
+        is_deployed = self.is_deployed
         message = (
             "SECRET_KEY is missing, a known default, or shorter than "
             f"{MIN_SECRET_KEY_LENGTH} characters. Anyone could forge login tokens. "
@@ -64,6 +64,15 @@ class Settings(BaseSettings):
         if is_deployed:
             raise RuntimeError(message)
         print(f"[Config] WARNING: {message}") 
+
+
+    @property
+    def is_deployed(self) -> bool:
+        """True on Render (it sets RENDER automatically) or when
+        ENVIRONMENT=production. Used to be strict in production but
+        forgiving on a developer's laptop."""
+        import os
+        return self.environment.lower() == "production" or bool(os.getenv("RENDER"))
 
     @property
     def upload_dir(self) -> Path:

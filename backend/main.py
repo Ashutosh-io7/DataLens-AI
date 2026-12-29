@@ -28,7 +28,14 @@ try:
         conn.execute(text("ALTER TABLE conversations ADD COLUMN IF NOT EXISTS user_id UUID REFERENCES users(id) ON DELETE SET NULL;"))
         conn.commit()
 except Exception as exc:
-    print(f"[Database] PostgreSQL migration notice — continuing with file-based storage if needed: {exc}")
+    if settings.is_deployed:
+        # In production a missing database means logins can't work, so
+        # crash the deploy (Render shows it red and emails you) instead of
+        # silently running on throwaway file storage.
+        raise RuntimeError(
+            f"Cannot connect to PostgreSQL. Check DATABASE_URL on Render. Details: {exc}"
+        ) from exc
+    print(f"[Database] WARNING: PostgreSQL unavailable, using local file storage for development: {exc}")
 
 app.add_middleware(
     CORSMiddleware,

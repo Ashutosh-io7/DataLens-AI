@@ -1,5 +1,6 @@
 from typing import Any
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile 
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel 
 from app.services.query_service import answer_question 
 
@@ -135,11 +136,16 @@ def health_check():
     except Exception:
         db_status = "disconnected"
 
-    return {
+    body = {
         "database": db_status,
         "llm_configured": bool(settings.google_api_key),
         "llm_model": settings.llm_model,
     }
+    if db_status != "connected":
+        # 503 = "Service Unavailable": lets Render (and any uptime monitor)
+        # see that the app is broken, instead of a cheerful 200 OK.
+        return JSONResponse(status_code=503, content=body)
+    return body
 
 @router.get("/{dataset_id}")
 def get_dataset(dataset_id: str, current_user: User = Depends(get_current_user)):

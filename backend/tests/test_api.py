@@ -13,7 +13,7 @@ class TestApiEndpoints:
 
     def test_health_check_endpoint(self, client):
         response = client.get("/api/datasets/health")
-        assert response.status_code == status.HTTP_200_OK
+        assert response.status_code in (status.HTTP_200_OK, status.HTTP_503_SERVICE_UNAVAILABLE)
         data = response.json()
         assert "database" in data
         assert "llm_configured" in data
@@ -63,3 +63,15 @@ class TestApiEndpoints:
 
         assert response.status_code == 413
         assert "too large" in response.json()["detail"].lower()
+
+    def test_health_returns_503_when_database_is_down(self, client, monkeypatch):
+        import app.routes.datasets as datasets_routes
+
+        def broken_session():
+            raise RuntimeError("database is down")
+
+        monkeypatch.setattr(datasets_routes, "SessionLocal", broken_session)
+        response = client.get("/api/datasets/health")
+
+        assert response.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+        assert response.json()["database"] == "disconnected"
